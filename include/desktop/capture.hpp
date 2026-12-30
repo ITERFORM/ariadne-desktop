@@ -36,14 +36,44 @@ struct CapturedFrame {
     std::string sha256;             // hex digest of png bytes
 };
 
+// Raw uncompressed top-down ARGB frame (4 bytes/px: [A,R,G,B]). Used for fast
+// MIT-SHM pixel-diff polling, ROI cropping, coordinate-grid overlays, and color
+// region searches without paying libpng encode cost on every poll.
+struct RawFrame {
+    int width = 0;
+    int height = 0;
+    std::vector<std::uint8_t> argb;
+};
+
+struct RegionDiff {
+    int changed_pixels = 0;
+    int total_pixels = 0;
+    double change_ratio = 0.0;
+    Rect bbox{0, 0, 0, 0};  // tight screen-space bounding box of changed pixels
+};
+
+struct ColorMatch {
+    Rect bbox{0, 0, 0, 0};
+    int cx = 0;
+    int cy = 0;
+    int pixels = 0;
+};
+
 // Pure helpers (no X connection; unit-testable anywhere):
-//  - encodePng: ARGB rows (top-down, 4 bytes/px, X11 z-priority ordering
-//    handled by the caller — pass premultiplied-agnostic raw ARGB) -> PNG.
-//    Returns false + err when encoded size would exceed max_bytes.
+//  - encodePng: ARGB rows (top-down, 4 bytes/px) -> PNG.
 //  - sha256Hex: native SHA-256, no external crypto dependency.
+//  - cropArgb / overlayGridArgb / diffArgb / findColorRegionsArgb / parseHexColor.
 bool encodePng(const std::uint8_t* argb_rows, int width, int height,
                int max_bytes, std::vector<std::uint8_t>& out, std::string& err);
 std::string sha256Hex(const std::uint8_t* data, std::size_t n);
+bool cropArgb(const RawFrame& src, Rect roi, RawFrame& out, Rect& clamped_roi);
+void overlayGridArgb(RawFrame& frame, int origin_x, int origin_y, int step = 100);
+RegionDiff diffArgb(const RawFrame& a, const RawFrame& b, Rect roi, int pixel_delta = 15);
+bool parseHexColor(const std::string& hex, std::uint8_t& r, std::uint8_t& g, std::uint8_t& b);
+std::vector<ColorMatch> findColorRegionsArgb(const RawFrame& frame, Rect roi,
+                                             std::uint8_t r, std::uint8_t g, std::uint8_t b,
+                                             int tolerance = 18, int min_pixels = 25,
+                                             int max_matches = 24);
 
 class X11Capture {
 public:
@@ -61,9 +91,13 @@ public:
     bool isOpen() const { return display_ != nullptr; }
     const char* backend() const { return backend_; }
 
-    // Capture the full root window. `id` is assigned by the caller (the core
-    // owns the CaptureId counter). NotReady when closed.
-    DesktopResult<CapturedFrame> capture(CaptureId id);
+    // Grab uncompressed full-root ARGB pixels without PNG encoding.
+    DesktopResult<RawFrame> captureRaw();
+
+    // Capture the full root window as PNG. `id` is assigned by the caller.
+    // Optionally copies the raw ARGB frame into `raw_out` so callers can cache
+    // a diff baseline without capturing twice.
+    DesktopResult<CapturedFrame> capture(CaptureId id, RawFrame* raw_out = nullptr);
 
 private:
     struct Display;  // Xlib handles (XDisplay*, window, visuals)

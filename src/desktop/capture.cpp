@@ -21,10 +21,14 @@
 #include <sys/shm.h>
 #include <sys/stat.h>
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <csetjmp>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <queue>
 
 namespace desktop {
 
@@ -260,6 +264,260 @@ bool encodePng(const std::uint8_t* argb_rows, int width, int height,
 }
 
 // ---------------------------------------------------------------------------
+// Pure ARGB helpers: ROI crop, coordinate grid overlay, pixel diff, color find.
+// ---------------------------------------------------------------------------
+
+bool cropArgb(const RawFrame& src, Rect roi, RawFrame& out, Rect& clamped_roi) {
+    out = RawFrame{};
+    clamped_roi = Rect{0, 0, 0, 0};
+    if (src.width <= 0 || src.height <= 0 ||
+        src.argb.size() < std::size_t(src.width) * std::size_t(src.height) * 4) {
+        return false;
+    }
+    int x0 = std::clamp(roi.x, 0, src.width);
+    int y0 = std::clamp(roi.y, 0, src.height);
+    int x1 = std::clamp(roi.x + roi.width, 0, src.width);
+    int y1 = std::clamp(roi.y + roi.height, 0, src.height);
+    if (x1 <= x0 || y1 <= y0) return false;
+
+    const int cw = x1 - x0;
+    const int ch = y1 - y0;
+    out.width = cw;
+    out.height = ch;
+    out.argb.resize(std::size_t(cw) * std::size_t(ch) * 4);
+    for (int y = 0; y < ch; ++y) {
+        const std::uint8_t* src_row =
+            &src.argb[(std::size_t(y0 + y) * std::size_t(src.width) + std::size_t(x0)) * 4];
+        std::uint8_t* dst_row = &out.argb[std::size_t(y) * std::size_t(cw) * 4];
+        std::memcpy(dst_row, src_row, std::size_t(cw) * 4);
+    }
+    clamped_roi = Rect{x0, y0, cw, ch};
+    return true;
+}
+
+namespace {
+
+// Minimal 3x5 bitmap digits '0'..'9' (row-major 3 bits per row) for crisp
+// coordinate ticks without external font dependencies.
+constexpr std::uint8_t kDigit3x5[10][5] = {
+    {0b111, 0b101, 0b101, 0b101, 0b111},  // 0
+    {0b010, 0b110, 0b010, 0b010, 0b111},  // 1
+    {0b111, 0b001, 0b111, 0b100, 0b111},  // 2
+    {0b111, 0b001, 0b111, 0b001, 0b111},  // 3
+    {0b101, 0b101, 0b111, 0b001, 0b001},  // 4
+    {0b111, 0b100, 0b111, 0b001, 0b111},  // 5
+    {0b111, 0b100, 0b111, 0b101, 0b111},  // 6
+    {0b111, 0b001, 0b001, 0b010, 0b010},  // 7
+    {0b111, 0b101, 0b111, 0b101, 0b111},  // 8
+    {0b111, 0b101, 0b111, 0b001, 0b111},  // 9
+};
+
+void blendPixel(RawFrame& f, int x, int y, std::uint8_t r, std::uint8_t g,
+                std::uint8_t b, int alpha_num, int alpha_den) {
+    if (x < 0 || y < 0 || x >= f.width || y >= f.height) return;
+    std::uint8_t* p = &f.argb[(std::size_t(y) * std::size_t(f.width) + std::size_t(x)) * 4];
+    const int inv = alpha_den - alpha_num;
+    p[0] = 0xffu;
+    p[1] = static_cast<std::uint8_t>((int(p[1]) * inv + int(r) * alpha_num) / alpha_den);
+    p[2] = static_cast<std::uint8_t>((int(p[2]) * inv + int(g) * alpha_num) / alpha_den);
+    p[3] = static_cast<std::uint8_t>((int(p[3]) * inv + int(b) * alpha_num) / alpha_den);
+}
+
+void drawLabel(RawFrame& f, int x0, int y0, int value) {
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%d", value);
+    const int len = static_cast<int>(std::strlen(buf));
+    const int bw = len * 4 + 3;
+    const int bh = 9;
+    for (int dy = 0; dy < bh; ++dy) {
+        for (int dx = 0; dx < bw; ++dx) {
+            blendPixel(f, x0 + dx, y0 + dy, 12, 12, 20, 4, 5);
+        }
+    }
+    int cx = x0 + 2;
+    for (int i = 0; i < len; ++i) {
+        if (buf[i] >= '0' && buf[i] <= '9') {
+            const int d = buf[i] - '0';
+            for (int row = 0; row < 5; ++row) {
+                for (int col = 0; col < 3; ++col) {
+                    if (kDigit3x5[d][row] & (1u << (2 - col))) {
+                        blendPixel(f, cx + col, y0 + 2 + row, 255, 230, 80, 1, 1);
+                    }
+                }
+            }
+        }
+        cx += 4;
+    }
+}
+
+}  // namespace
+
+void overlayGridArgb(RawFrame& frame, int origin_x, int origin_y, int step) {
+    if (frame.width <= 0 || frame.height <= 0 ||
+        frame.argb.size() < std::size_t(frame.width) * std::size_t(frame.height) * 4) {
+        return;
+    }
+    step = std::clamp(step, 20, 500);
+    // Align lines to global screen multiples of `step` so labels match screen coords.
+    const int first_x = ((origin_x + step - 1) / step) * step - origin_x;
+    const int first_y = ((origin_y + step - 1) / step) * step - origin_y;
+
+    for (int gx = first_x; gx < frame.width; gx += step) {
+        for (int y = 0; y < frame.height; ++y) {
+            blendPixel(frame, gx, y, 255, 210, 40, 2, 5);
+        }
+        drawLabel(frame, gx + 2, 2, origin_x + gx);
+    }
+    for (int gy = first_y; gy < frame.height; gy += step) {
+        for (int x = 0; x < frame.width; ++x) {
+            blendPixel(frame, x, gy, 255, 210, 40, 2, 5);
+        }
+        drawLabel(frame, 2, gy + 2, origin_y + gy);
+    }
+}
+
+RegionDiff diffArgb(const RawFrame& a, const RawFrame& b, Rect roi, int pixel_delta) {
+    RegionDiff d;
+    if (a.width <= 0 || a.height <= 0 || a.width != b.width || a.height != b.height) return d;
+    const std::size_t need = std::size_t(a.width) * std::size_t(a.height) * 4;
+    if (a.argb.size() < need || b.argb.size() < need) return d;
+
+    const int x0 = std::clamp(roi.x, 0, a.width);
+    const int y0 = std::clamp(roi.y, 0, a.height);
+    const int x1 = std::clamp(roi.x + roi.width, 0, a.width);
+    const int y1 = std::clamp(roi.y + roi.height, 0, a.height);
+    if (x1 <= x0 || y1 <= y0) return d;
+
+    pixel_delta = std::clamp(pixel_delta, 1, 255);
+    int min_x = x1, min_y = y1, max_x = -1, max_y = -1;
+    const int w = a.width;
+    for (int y = y0; y < y1; ++y) {
+        const std::uint8_t* ra = &a.argb[(std::size_t(y) * std::size_t(w) + std::size_t(x0)) * 4];
+        const std::uint8_t* rb = &b.argb[(std::size_t(y) * std::size_t(w) + std::size_t(x0)) * 4];
+        for (int x = x0; x < x1; ++x) {
+            const int dr = std::abs(int(ra[1]) - int(rb[1]));
+            const int dg = std::abs(int(ra[2]) - int(rb[2]));
+            const int db = std::abs(int(ra[3]) - int(rb[3]));
+            if (dr >= pixel_delta || dg >= pixel_delta || db >= pixel_delta) {
+                ++d.changed_pixels;
+                if (x < min_x) min_x = x;
+                if (x > max_x) max_x = x;
+                if (y < min_y) min_y = y;
+                if (y > max_y) max_y = y;
+            }
+            ra += 4;
+            rb += 4;
+        }
+    }
+    d.total_pixels = (x1 - x0) * (y1 - y0);
+    d.change_ratio = d.total_pixels > 0
+                         ? static_cast<double>(d.changed_pixels) / static_cast<double>(d.total_pixels)
+                         : 0.0;
+    if (d.changed_pixels > 0) {
+        d.bbox = Rect{min_x, min_y, max_x - min_x + 1, max_y - min_y + 1};
+    }
+    return d;
+}
+
+bool parseHexColor(const std::string& hex, std::uint8_t& r, std::uint8_t& g, std::uint8_t& b) {
+    std::size_t off = (!hex.empty() && hex[0] == '#') ? 1 : 0;
+    if (hex.size() - off != 6) return false;
+    auto nib = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+        return -1;
+    };
+    int v[6];
+    for (int i = 0; i < 6; ++i) {
+        v[i] = nib(hex[off + std::size_t(i)]);
+        if (v[i] < 0) return false;
+    }
+    r = static_cast<std::uint8_t>((v[0] << 4) | v[1]);
+    g = static_cast<std::uint8_t>((v[2] << 4) | v[3]);
+    b = static_cast<std::uint8_t>((v[4] << 4) | v[5]);
+    return true;
+}
+
+std::vector<ColorMatch> findColorRegionsArgb(const RawFrame& frame, Rect roi,
+                                             std::uint8_t r, std::uint8_t g, std::uint8_t b,
+                                             int tolerance, int min_pixels, int max_matches) {
+    std::vector<ColorMatch> out;
+    if (frame.width <= 0 || frame.height <= 0 ||
+        frame.argb.size() < std::size_t(frame.width) * std::size_t(frame.height) * 4) {
+        return out;
+    }
+    const int x0 = std::clamp(roi.x, 0, frame.width);
+    const int y0 = std::clamp(roi.y, 0, frame.height);
+    const int x1 = std::clamp(roi.x + roi.width, 0, frame.width);
+    const int y1 = std::clamp(roi.y + roi.height, 0, frame.height);
+    if (x1 <= x0 || y1 <= y0) return out;
+
+    tolerance = std::clamp(tolerance, 0, 255);
+    min_pixels = std::max(1, min_pixels);
+    max_matches = std::clamp(max_matches, 1, 64);
+
+    const int rw = x1 - x0;
+    const int rh = y1 - y0;
+    std::vector<std::uint8_t> mask(std::size_t(rw) * std::size_t(rh), 0);
+    for (int y = 0; y < rh; ++y) {
+        const std::uint8_t* row =
+            &frame.argb[(std::size_t(y0 + y) * std::size_t(frame.width) + std::size_t(x0)) * 4];
+        for (int x = 0; x < rw; ++x) {
+            if (std::abs(int(row[1]) - int(r)) <= tolerance &&
+                std::abs(int(row[2]) - int(g)) <= tolerance &&
+                std::abs(int(row[3]) - int(b)) <= tolerance) {
+                mask[std::size_t(y) * std::size_t(rw) + std::size_t(x)] = 1;
+            }
+            row += 4;
+        }
+    }
+
+    std::queue<std::pair<int, int>> q;
+    for (int y = 0; y < rh; ++y) {
+        for (int x = 0; x < rw; ++x) {
+            const std::size_t idx = std::size_t(y) * std::size_t(rw) + std::size_t(x);
+            if (mask[idx] != 1) continue;
+            mask[idx] = 2;
+            q.push({x, y});
+            int minx = x, maxx = x, miny = y, maxy = y, cnt = 0;
+            while (!q.empty()) {
+                auto [cx, cy] = q.front();
+                q.pop();
+                ++cnt;
+                if (cx < minx) minx = cx;
+                if (cx > maxx) maxx = cx;
+                if (cy < miny) miny = cy;
+                if (cy > maxy) maxy = cy;
+                const int dirs[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+                for (const auto& dir : dirs) {
+                    const int nx = cx + dir[0], ny = cy + dir[1];
+                    if (nx < 0 || ny < 0 || nx >= rw || ny >= rh) continue;
+                    const std::size_t nidx = std::size_t(ny) * std::size_t(rw) + std::size_t(nx);
+                    if (mask[nidx] == 1) {
+                        mask[nidx] = 2;
+                        q.push({nx, ny});
+                    }
+                }
+            }
+            if (cnt >= min_pixels) {
+                ColorMatch m;
+                m.bbox = Rect{x0 + minx, y0 + miny, maxx - minx + 1, maxy - miny + 1};
+                m.cx = m.bbox.x + m.bbox.width / 2;
+                m.cy = m.bbox.y + m.bbox.height / 2;
+                m.pixels = cnt;
+                out.push_back(m);
+            }
+        }
+    }
+    std::sort(out.begin(), out.end(), [](const ColorMatch& a, const ColorMatch& b) {
+        return a.pixels > b.pixels;
+    });
+    if (static_cast<int>(out.size()) > max_matches) out.resize(std::size_t(max_matches));
+    return out;
+}
+
+// ---------------------------------------------------------------------------
 // X11Capture
 // ---------------------------------------------------------------------------
 
@@ -323,13 +581,13 @@ void X11Capture::close() {
     backend_ = "none";
 }
 
-DesktopResult<CapturedFrame> X11Capture::capture(CaptureId id) {
+DesktopResult<RawFrame> X11Capture::captureRaw() {
     if (display_ == nullptr) {
-        return DesktopResult<CapturedFrame>::makeError(
+        return DesktopResult<RawFrame>::makeError(
             ErrorCode::NotReady, "capture requested while X11Capture is closed");
     }
     if (!xConnAlive(display_->xdisplay)) {
-        return DesktopResult<CapturedFrame>::makeError(
+        return DesktopResult<RawFrame>::makeError(
             ErrorCode::Unavailable, "X connection lost: display died");
     }
     ::Display* xdisplay = display_->xdisplay;
@@ -339,14 +597,17 @@ DesktopResult<CapturedFrame> X11Capture::capture(CaptureId id) {
     const int width = WidthOfScreen(ScreenOfDisplay(xdisplay, screen));
     const int height = HeightOfScreen(ScreenOfDisplay(xdisplay, screen));
     if (width <= 0 || height <= 0) {
-        return DesktopResult<CapturedFrame>::makeError(
+        return DesktopResult<RawFrame>::makeError(
             ErrorCode::Unavailable, "display reports non-positive screen geometry");
     }
     const Window root = RootWindow(xdisplay, screen);
     Visual* visual = DefaultVisual(xdisplay, screen);
     const int depth = DefaultDepth(xdisplay, screen);
 
-    std::vector<std::uint8_t> argb(std::size_t(width) * std::size_t(height) * 4);
+    RawFrame raw;
+    raw.width = width;
+    raw.height = height;
+    raw.argb.resize(std::size_t(width) * std::size_t(height) * 4);
     XImage* image = nullptr;
     bool shm_active = false;
     XShmSegmentInfo shminfo{};
@@ -357,21 +618,21 @@ DesktopResult<CapturedFrame> X11Capture::capture(CaptureId id) {
                                 nullptr, &shminfo,
                                 std::uint32_t(width), std::uint32_t(height));
         if (image == nullptr) {
-            return DesktopResult<CapturedFrame>::makeError(
+            return DesktopResult<RawFrame>::makeError(
                 ErrorCode::Unavailable, "XShmCreateImage failed");
         }
         const std::size_t nbytes = std::size_t(height) * image->bytes_per_line;
         shmid = shmget(IPC_PRIVATE, nbytes, IPC_CREAT | 0600);
         if (shmid < 0) {
             XDestroyImage(image);
-            return DesktopResult<CapturedFrame>::makeError(
+            return DesktopResult<RawFrame>::makeError(
                 ErrorCode::Unavailable, "shmget failed for MIT-SHM capture buffer");
         }
         shminfo.shmaddr = static_cast<char*>(shmat(shmid, nullptr, 0));
         if (shminfo.shmaddr == reinterpret_cast<char*>(-1)) {
             shmctl(shmid, IPC_RMID, nullptr);
             XDestroyImage(image);
-            return DesktopResult<CapturedFrame>::makeError(
+            return DesktopResult<RawFrame>::makeError(
                 ErrorCode::Unavailable, "shmat failed for MIT-SHM capture buffer");
         }
         shminfo.shmid = shmid;
@@ -384,7 +645,7 @@ DesktopResult<CapturedFrame> X11Capture::capture(CaptureId id) {
         image = XGetImage(xdisplay, root, 0, 0, std::uint32_t(width),
                           std::uint32_t(height), AllPlanes, ZPixmap);
         if (image == nullptr) {
-            return DesktopResult<CapturedFrame>::makeError(
+            return DesktopResult<RawFrame>::makeError(
                 ErrorCode::Unavailable, "XGetImage failed");
         }
     }
@@ -399,7 +660,7 @@ DesktopResult<CapturedFrame> X11Capture::capture(CaptureId id) {
             shmctl(shmid, IPC_RMID, nullptr);
         }
         XDestroyImage(image);
-        return DesktopResult<CapturedFrame>::makeError(ErrorCode::Unavailable, msg);
+        return DesktopResult<RawFrame>::makeError(ErrorCode::Unavailable, msg);
     }
 
     bool grabbed = true;
@@ -413,7 +674,7 @@ DesktopResult<CapturedFrame> X11Capture::capture(CaptureId id) {
             shmctl(shmid, IPC_RMID, nullptr);
         }
         XDestroyImage(image);
-        return DesktopResult<CapturedFrame>::makeError(
+        return DesktopResult<RawFrame>::makeError(
             ErrorCode::Unavailable, "screen grab failed");
     }
 
@@ -426,11 +687,11 @@ DesktopResult<CapturedFrame> X11Capture::capture(CaptureId id) {
         for (int x = 0; x < width; ++x) {
             std::uint32_t px = 0;
             std::memcpy(&px, row + std::size_t(x) * 4, 4);
-            std::uint8_t* dst = &argb[(std::size_t(y) * width + x) * 4];
-            dst[0] = 0xffu;                 // A (opaque root pixels)
-            dst[1] = std::uint8_t(px >> 16);  // R
-            dst[2] = std::uint8_t(px >> 8);   // G
-            dst[3] = std::uint8_t(px);        // B
+            std::uint8_t* dst = &raw.argb[(std::size_t(y) * width + x) * 4];
+            dst[0] = 0xffu;
+            dst[1] = std::uint8_t(px >> 16);
+            dst[2] = std::uint8_t(px >> 8);
+            dst[3] = std::uint8_t(px);
         }
     }
 
@@ -440,25 +701,30 @@ DesktopResult<CapturedFrame> X11Capture::capture(CaptureId id) {
         shmctl(shmid, IPC_RMID, nullptr);
     }
     XDestroyImage(image);
+    return DesktopResult<RawFrame>::makeOk(std::move(raw));
+}
+
+DesktopResult<CapturedFrame> X11Capture::capture(CaptureId id, RawFrame* raw_out) {
+    auto raw_res = captureRaw();
+    if (!raw_res.isOk()) return raw_res.errorAs<CapturedFrame>();
+    RawFrame& raw = raw_res.value();
 
     CapturedFrame frame;
     std::string err;
-    if (!encodePng(argb.data(), width, height, settings_.max_bytes, frame.png, err)) {
-        // §9: max_bytes is the response-size limit — exceeding it is a
-        // protocol failure (the response can't be carried), not availability.
-        // Other encode failures (bad dims, libpng/zlib init) stay Unavailable.
+    if (!encodePng(raw.argb.data(), raw.width, raw.height, settings_.max_bytes, frame.png, err)) {
         const ErrorCode code = (err.rfind("resource exhausted", 0) == 0)
                                    ? ErrorCode::ProtocolError
                                    : ErrorCode::Unavailable;
         return DesktopResult<CapturedFrame>::makeError(code, err);
     }
     frame.id = id;
-    frame.width = width;
-    frame.height = height;
+    frame.width = raw.width;
+    frame.height = raw.height;
     frame.timestamp_ms = std::uint64_t(
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count());
     frame.sha256 = sha256Hex(frame.png.data(), frame.png.size());
+    if (raw_out != nullptr) *raw_out = std::move(raw);
     return DesktopResult<CapturedFrame>::makeOk(std::move(frame));
 }
 

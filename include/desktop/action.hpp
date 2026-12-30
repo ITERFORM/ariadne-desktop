@@ -19,10 +19,11 @@ namespace desktop {
 enum class ActionKind {
     Launch,      // start an approved app
     Focus,       // focus a window
-    Click,       // coordinate click relative to a window
+    Click,       // coordinate click (window-relative or screen-absolute)
+    Drag,        // coordinate drag-and-drop (window-relative or screen-absolute)
     Type,        // UTF-8 text into the focused/target window
     Key,         // key chord
-    Scroll,      // scroll a window
+    Scroll,      // scroll a window or screen point
     Close,       // close a window (kill the owning client politely: wmctl)
     Wait,        // wait for a window/state condition (read-only)
     Capture,     // screenshot (read-only)
@@ -32,8 +33,8 @@ enum class ActionKind {
 inline bool actionKindIsMutating(ActionKind k) {
     switch (k) {
         case ActionKind::Launch: case ActionKind::Focus: case ActionKind::Click:
-        case ActionKind::Type: case ActionKind::Key: case ActionKind::Scroll:
-        case ActionKind::Close:
+        case ActionKind::Drag: case ActionKind::Type: case ActionKind::Key:
+        case ActionKind::Scroll: case ActionKind::Close:
             return true;
         default:
             return false;  // Wait/Capture/Observe are reads
@@ -77,8 +78,12 @@ struct DesktopAction {
 
     // Payload:
     std::string app_id;              // Launch
-    Point offset{};                  // Click/Scroll, window-relative
-    bool button_right = false;       // Click
+    bool screen_coords = false;      // Click/Drag/Scroll: true => screen-absolute (x, y)
+    Point offset{};                  // Click/Scroll point or Drag origin
+    Point offset2{};                 // Drag destination
+    int drag_steps = 12;             // Drag interpolation steps
+    int drag_duration_ms = 220;      // Drag duration ms
+    bool button_right = false;       // Click/Drag
     bool double_click = false;       // Click
     std::string text;                // Type (may be secret — never logged)
     bool secret = false;             // Type: mark for redaction + approval

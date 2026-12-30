@@ -66,15 +66,83 @@ public:
 
     DesktopResult<Json> click(WindowId id, const std::string& title_hint,
                               int dx, int dy, bool right, bool double_click,
-                              const Grounding& grounding);
+                              const Grounding& grounding,
+                              bool screen_coords = false);
+    DesktopResult<Json> drag(WindowId id, const std::string& title_hint,
+                             int x1, int y1, int x2, int y2,
+                             int steps, int duration_ms, bool right,
+                             const Grounding& grounding,
+                             bool screen_coords = false);
     DesktopResult<Json> type(const std::string& utf8, bool secret);
     DesktopResult<Json> key(const std::vector<std::string>& keys);
     DesktopResult<Json> scroll(WindowId id, const std::string& title_hint,
-                               int clicks, const Grounding& grounding);
+                               int clicks, const Grounding& grounding,
+                               int dx = 0, int dy = 0,
+                               bool screen_coords = false);
     DesktopResult<Json> closeWindow(WindowId id, const std::string& title_hint = "");
     DesktopResult<Json> wait(const std::string& title, bool gone,
                              int timeout_ms);
     DesktopResult<Json> clipboardSet(const std::string& text);
+
+    // ── Observation / Precision / Change-Detection / Extraction surface ──
+    struct ScreenshotRequest {
+        bool has_roi = false;
+        Rect roi{0, 0, 0, 0};
+        WindowId window_id = 0;
+        std::string title_hint;
+        bool grid = false;
+        int grid_step = 100;
+    };
+    DesktopResult<Json> screenshot(const ScreenshotRequest& req,
+                                   std::vector<std::uint8_t>* png_out = nullptr);
+
+    struct ChangeRequest {
+        bool has_roi = false;
+        Rect roi{0, 0, 0, 0};
+        WindowId window_id = 0;
+        std::string title_hint;
+        double threshold = 0.001;
+        int pixel_delta = 15;
+        int timeout_ms = 0;
+        int poll_ms = 150;
+        bool include_png = false;
+    };
+    DesktopResult<Json> detectChange(const ChangeRequest& req,
+                                     std::vector<std::uint8_t>* png_out = nullptr);
+
+    struct ExtractRequest {
+        std::string mode;  // "ocr" | "clipboard" | "" (auto)
+        bool has_roi = false;
+        Rect roi{0, 0, 0, 0};
+        WindowId window_id = 0;
+        std::string title_hint;
+        int psm = 6;
+        int timeout_ms = 5000;
+    };
+    DesktopResult<Json> extract(const ExtractRequest& req);
+
+    struct FindRequest {
+        std::string query;  // OCR text substring search
+        std::string color;  // #RRGGBB native ARGB color-cluster search
+        int tolerance = 18;
+        int min_pixels = 25;
+        int max_matches = 24;
+        bool has_roi = false;
+        Rect roi{0, 0, 0, 0};
+        WindowId window_id = 0;
+        std::string title_hint;
+    };
+    DesktopResult<Json> find(const FindRequest& req);
+
+    struct WaitElementRequest {
+        FindRequest find;
+        bool gone = false;
+        int timeout_ms = 10000;
+        int poll_ms = 250;
+        bool include_png = false;
+    };
+    DesktopResult<Json> waitForElement(const WaitElementRequest& req,
+                                       std::vector<std::uint8_t>* png_out = nullptr);
 
     // ── Event pump ────────────────────────────────────────────────────
     // Drain i3 + X events, update state (revision bumps on observable
@@ -92,6 +160,9 @@ private:
     DesktopResult<void> executeAction(const DesktopAction& action);
     DesktopResult<void> refreshState();                          // i3 tree -> state_
     DesktopResult<CapturedFrame> captureNow();
+    DesktopResult<Rect> resolveRoi(bool has_roi, Rect roi, WindowId wid,
+                                   const std::string& title_hint,
+                                   int screen_w, int screen_h);
     ActionResult verifyAction(const DesktopAction& action,
                               const DesktopState& before);
     void logAction(const DesktopAction& action,
@@ -114,6 +185,12 @@ private:
     ActionId next_action_id_ = 1;
     CaptureId last_capture_id_ = 0;
     Revision last_verified_revision_ = 0;
+    RawFrame last_raw_frame_;  // cached full-screen baseline for detectChange
+    // Last resolved root coordinates from executeAction (for transparent replies)
+    Point last_from_{0, 0};
+    Point last_to_{0, 0};
+    bool last_has_coords_ = false;
+    bool last_has_drag_coords_ = false;
 };
 
 }  // namespace desktop

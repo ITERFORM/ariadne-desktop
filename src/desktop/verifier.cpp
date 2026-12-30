@@ -95,6 +95,10 @@ ActionVerifier::Evidence ActionVerifier::verify(const DesktopAction& action,
             ev.state = ActionState::Dispatched;
             ev.detail = "pointer event injected via XTEST";
             break;
+        case ActionKind::Drag:
+            ev.state = ActionState::Dispatched;
+            ev.detail = "drag event injected via XTEST";
+            break;
         case ActionKind::Scroll:
             ev.state = ActionState::Dispatched;
             ev.detail = "scroll event injected via XTEST";
@@ -130,7 +134,8 @@ DesktopResult<void> ActionVerifier::checkGrounding(const DesktopAction& action,
                                                    const DesktopState& current,
                                                    CaptureId latest_capture,
                                                    std::string& error) const {
-    if (action.kind != ActionKind::Click && action.kind != ActionKind::Scroll) {
+    if (action.kind != ActionKind::Click && action.kind != ActionKind::Scroll &&
+        action.kind != ActionKind::Drag) {
         return DesktopResult<void>::makeOk();
     }
     if (action.capture_id == 0 || action.capture_id != latest_capture) {

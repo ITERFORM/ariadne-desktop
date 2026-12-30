@@ -58,7 +58,7 @@ FROM ${DEBIAN_BASE} AS runtime
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       xvfb i3 x11vnc xauth dbus-x11 i3status rxvt-unicode fastfetch \
-      firefox-esr curl \
+      firefox-esr curl tesseract-ocr tesseract-ocr-eng \
       libx11-6 libxext6 libxtst6 libpng16-16 \
       fonts-dejavu-core procps ca-certificates \
  && rm -rf /var/lib/apt/lists/* \

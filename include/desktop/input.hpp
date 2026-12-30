@@ -47,6 +47,11 @@ public:
     // press/release pairs.
     DesktopResult<void> click(int root_x, int root_y, bool right = false,
                               bool double_click = false);
+    // Drag from (x1, y1) to (x2, y2) via smooth interpolated XTEST motion.
+    // Guaranteed button release on every path.
+    DesktopResult<void> drag(int x1, int y1, int x2, int y2,
+                             int steps = 12, int duration_ms = 220,
+                             bool right = false);
     // clicks > 0 = scroll down (button 5), < 0 = scroll up (button 4).
     DesktopResult<void> scroll(int root_x, int root_y, int clicks);
     // Keysym chord; empty vector is InvalidRequest.

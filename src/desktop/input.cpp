@@ -16,7 +16,10 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
+#include <cmath>
 #include <cstdlib>
+#include <thread>
 #include <utility>
 
 #include <X11/Xlib.h>
@@ -190,6 +193,43 @@ DesktopResult<void> X11Input::click(int root_x, int root_y, bool right,
         ::XTestFakeButtonEvent(display_->xconn, button, False, kNow);
         sync(display_->xconn);
     }
+    return DesktopResult<void>::makeOk();
+}
+
+DesktopResult<void> X11Input::drag(int x1, int y1, int x2, int y2,
+                                   int steps, int duration_ms, bool right) {
+    if (!isOpen()) {
+        return DesktopResult<void>::makeError(ErrorCode::NotReady,
+                                              "X11Input not open");
+    }
+    if (!xConnAlive(display_->xconn)) {
+        return DesktopResult<void>::makeError(
+            ErrorCode::Unavailable, "X connection lost: display died");
+    }
+    steps = std::clamp(steps, 2, 60);
+    duration_ms = std::clamp(duration_ms, 40, 3000);
+    const int step_ms = std::max(1, duration_ms / steps);
+    const unsigned int button = right ? 3u : 1u;
+
+    // Move to origin, press, settle briefly so web/UI drag handlers arm,
+    // interpolate smoothly to destination, and unconditionally release.
+    ::XTestFakeMotionEvent(display_->xconn, display_->screen, x1, y1, kNow);
+    sync(display_->xconn);
+    ::XTestFakeButtonEvent(display_->xconn, button, True, kNow);
+    sync(display_->xconn);
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+    for (int i = 1; i <= steps; ++i) {
+        const double t = static_cast<double>(i) / static_cast<double>(steps);
+        const int mx = x1 + static_cast<int>(std::lround(static_cast<double>(x2 - x1) * t));
+        const int my = y1 + static_cast<int>(std::lround(static_cast<double>(y2 - y1) * t));
+        ::XTestFakeMotionEvent(display_->xconn, display_->screen, mx, my, kNow);
+        sync(display_->xconn);
+        std::this_thread::sleep_for(std::chrono::milliseconds(step_ms));
+    }
+
+    ::XTestFakeButtonEvent(display_->xconn, button, False, kNow);
+    sync(display_->xconn);
     return DesktopResult<void>::makeOk();
 }
 

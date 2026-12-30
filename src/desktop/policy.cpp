@@ -84,6 +84,7 @@ DesktopPolicy::Decision DesktopPolicy::evaluate(const DesktopAction& action,
             break;
         }
         case ActionKind::Click:
+        case ActionKind::Drag:
         case ActionKind::Scroll: {
             // 3. Coordinate grounding check.
             if (!grounding_current) {
