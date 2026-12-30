@@ -323,31 +323,45 @@ void blendPixel(RawFrame& f, int x, int y, std::uint8_t r, std::uint8_t g,
     p[3] = static_cast<std::uint8_t>((int(p[3]) * inv + int(b) * alpha_num) / alpha_den);
 }
 
-void drawLabel(RawFrame& f, int x0, int y0, int value) {
+void drawLabel(RawFrame& f, int x0, int y0, int value, int scale = 2) {
     char buf[16];
     std::snprintf(buf, sizeof(buf), "%d", value);
     const int len = static_cast<int>(std::strlen(buf));
-    const int bw = len * 4 + 3;
-    const int bh = 9;
+    scale = std::clamp(scale, 1, 3);
+    const int pad = 2 * scale;
+    const int gw = 3 * scale;
+    const int gh = 5 * scale;
+    const int adv = 4 * scale;
+    const int bw = len * adv - scale + 2 * pad;
+    const int bh = gh + 2 * pad;
+    // Keep the label pill fully inside the frame when near the right/bottom edge.
+    if (x0 + bw > f.width) x0 = std::max(0, f.width - bw);
+    if (y0 + bh > f.height) y0 = std::max(0, f.height - bh);
     for (int dy = 0; dy < bh; ++dy) {
         for (int dx = 0; dx < bw; ++dx) {
-            blendPixel(f, x0 + dx, y0 + dy, 12, 12, 20, 4, 5);
+            blendPixel(f, x0 + dx, y0 + dy, 8, 8, 16, 9, 10);
         }
     }
-    int cx = x0 + 2;
+    int cx = x0 + pad;
     for (int i = 0; i < len; ++i) {
         if (buf[i] >= '0' && buf[i] <= '9') {
             const int d = buf[i] - '0';
             for (int row = 0; row < 5; ++row) {
                 for (int col = 0; col < 3; ++col) {
                     if (kDigit3x5[d][row] & (1u << (2 - col))) {
-                        blendPixel(f, cx + col, y0 + 2 + row, 255, 230, 80, 1, 1);
+                        for (int sy = 0; sy < scale; ++sy) {
+                            for (int sx = 0; sx < scale; ++sx) {
+                                blendPixel(f, cx + col * scale + sx, y0 + pad + row * scale + sy,
+                                           255, 235, 60, 1, 1);
+                            }
+                        }
                     }
                 }
             }
         }
-        cx += 4;
+        cx += adv;
     }
+    (void)gw;
 }
 
 }  // namespace
@@ -358,21 +372,39 @@ void overlayGridArgb(RawFrame& frame, int origin_x, int origin_y, int step) {
         return;
     }
     step = std::clamp(step, 20, 500);
+    // Use bold 2x labels on real screenshots; fall back to 1x on tiny synthetic frames.
+    const int scale = (frame.width >= 200 && frame.height >= 200) ? 2 : 1;
+    const int label_h = 5 * scale + 4 * scale;
     // Align lines to global screen multiples of `step` so labels match screen coords.
     const int first_x = ((origin_x + step - 1) / step) * step - origin_x;
     const int first_y = ((origin_y + step - 1) / step) * step - origin_y;
 
     for (int gx = first_x; gx < frame.width; gx += step) {
         for (int y = 0; y < frame.height; ++y) {
-            blendPixel(frame, gx, y, 255, 210, 40, 2, 5);
+            blendPixel(frame, gx, y, 255, 215, 40, 3, 5);
         }
-        drawLabel(frame, gx + 2, 2, origin_x + gx);
+        drawLabel(frame, gx + 3, 2, origin_x + gx, scale);
+        if (frame.height >= 200) {
+            drawLabel(frame, gx + 3, frame.height - label_h - 2, origin_x + gx, scale);
+        }
     }
     for (int gy = first_y; gy < frame.height; gy += step) {
         for (int x = 0; x < frame.width; ++x) {
-            blendPixel(frame, x, gy, 255, 210, 40, 2, 5);
+            blendPixel(frame, x, gy, 255, 215, 40, 3, 5);
         }
-        drawLabel(frame, 2, gy + 2, origin_y + gy);
+        drawLabel(frame, 2, gy + 3, origin_y + gy, scale);
+        if (frame.width >= 240) {
+            drawLabel(frame, frame.width - 1, gy + 3, origin_y + gy, scale);
+        }
+    }
+    // Crisp bright ticks at grid intersections so targets near the middle are easy to read.
+    for (int gy = first_y; gy < frame.height; gy += step) {
+        for (int gx = first_x; gx < frame.width; gx += step) {
+            for (int d = -2; d <= 2; ++d) {
+                blendPixel(frame, gx + d, gy, 255, 240, 80, 1, 1);
+                blendPixel(frame, gx, gy + d, 255, 240, 80, 1, 1);
+            }
+        }
     }
 }
 
